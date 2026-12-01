@@ -22,6 +22,9 @@
 
 #define HW60_IS_MK1
 
+// Average and low-pass filter the motor temperature in raw ADC counts, then convert
+#define MOTOR_TEMP_FILTER_ADC
+
 #include "hw_60_core.h"
 
 #endif /* HW_60_H_ */

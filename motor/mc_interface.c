@@ -91,6 +91,12 @@ typedef struct {
 	float m_input_voltage_filtered_slower;
 	float m_temp_override;
 	float m_i_in_filter;
+#ifdef MOTOR_TEMP_FILTER_ADC
+	uint32_t m_temp_motor_adc_sum;
+	uint32_t m_temp_motor_adc_samples;
+	float m_temp_motor_adc_block; // Average of the last full 1 ms block, raw ADC counts
+	float m_temp_motor_adc_filtered;
+#endif
 
 	// Backup data counters
 	uint64_t m_odometer_last;
@@ -145,6 +151,9 @@ static volatile fault_data_local m_fault_data = {0, FAULT_CODE_NONE, 0, 0, {0, 0
 
 // Private functions
 static void update_override_limits(volatile motor_if_state_t *motor, volatile mc_configuration *conf);
+#ifdef MOTOR_TEMP_FILTER_ADC
+static float motor_temp_from_adc(float adc, volatile mc_configuration *conf);
+#endif
 static void run_timer_tasks(volatile motor_if_state_t *motor);
 static void update_stats(volatile motor_if_state_t *motor);
 static volatile motor_if_state_t *motor_now(void);
@@ -1892,6 +1901,18 @@ void mc_interface_mc_timer_isr(bool is_second_motor, float dt) {
 	const float input_voltage = GET_INPUT_VOLTAGE();
 	UTILS_LP_FAST(motor->m_input_voltage_filtered, input_voltage, 0.02);
 
+#ifdef MOTOR_TEMP_FILTER_ADC
+	// Average the motor temperature ADC over blocks of exactly 1 ms. The timer thread reads it at
+	// about 1 kHz, and the block average nulls noise at multiples of 1 kHz that would alias otherwise.
+	motor->m_temp_motor_adc_sum += ADC_Value[is_second_motor ? ADC_IND_TEMP_MOTOR_2 : ADC_IND_TEMP_MOTOR];
+	motor->m_temp_motor_adc_samples++;
+	if (motor->m_temp_motor_adc_samples >= (uint32_t)(1.0e-3 / dt + 0.5)) {
+		motor->m_temp_motor_adc_block = (float)motor->m_temp_motor_adc_sum / (float)motor->m_temp_motor_adc_samples;
+		motor->m_temp_motor_adc_sum = 0;
+		motor->m_temp_motor_adc_samples = 0;
+	}
+#endif
+
 	FOC_PROFILE_LINE_FINE()
 
 	// Check for faults that should stop the motor
@@ -2234,6 +2255,57 @@ void mc_interface_adc_inj_int_handler(void) {
 	}
 }
 
+#ifdef MOTOR_TEMP_FILTER_ADC
+/**
+ * Convert a motor temperature sensor reading to a temperature. Same as the
+ * *_TEMP_MOTOR macros in hw.h, but for a given (filtered) ADC value.
+ *
+ * @param adc
+ * Raw ADC counts, can be fractional.
+ *
+ * @return
+ * The motor temperature in degrees C.
+ */
+static float motor_temp_from_adc(float adc, volatile mc_configuration *conf) {
+	const float res = NTC_RES_MOTOR(adc);
+
+	switch(conf->m_motor_temp_sens_type) {
+	case TEMP_SENSOR_NTC_10K_25C:
+		return 1.0 / ((logf(res / 10000.0) / conf->m_ntc_motor_beta) + (1.0 / 298.15)) - 273.15;
+
+	case TEMP_SENSOR_NTC_100K_25C:
+		return 1.0 / ((logf(res / 100000.0) / conf->m_ntc_motor_beta) + (1.0 / 298.15)) - 273.15;
+
+	case TEMP_SENSOR_PTC_1K_100C:
+		return ((res - 1000.0) / 1000.0) * 100 / conf->m_ptc_motor_coeff + 100;
+
+	case TEMP_SENSOR_KTY83_122: {
+		float pow2 = res * res;
+		return 0.0000000102114874947423 * pow2 * res - 0.000069967997703501 * pow2 +
+				0.243402040973194 * res - 160.145048329356;
+	}
+
+	case TEMP_SENSOR_KTY84_130:
+		return -7.82531699e-12 * res * res * res * res + 6.34445902e-8 * res * res * res -
+				0.00020119157  * res * res + 0.407683016 * res - 161.357536;
+
+	case TEMP_SENSOR_NTCX:
+		return 1.0 / ((logf(res / conf->m_ntcx_ptcx_res) / conf->m_ntc_motor_beta) +
+				(1.0 / (273.15 + conf->m_ntcx_ptcx_temp_base))) - 273.15;
+
+	case TEMP_SENSOR_PTCX:
+		return ((res - conf->m_ntcx_ptcx_res) / conf->m_ntcx_ptcx_res) * 100 / conf->m_ptc_motor_coeff +
+				conf->m_ntcx_ptcx_temp_base;
+
+	case TEMP_SENSOR_PT1000:
+		return -(sqrtf(-0.00232 * res + 17.59246) - 3.908) / 0.00116;
+
+	default:
+		return 0.0;
+	}
+}
+#endif
+
 /**
  * Update the override limits for a configuration based on MOSFET temperature etc.
  *
@@ -2268,6 +2340,28 @@ static void update_override_limits(volatile motor_if_state_t *motor, volatile mc
 
 	float temp_motor = 0.0;
 
+#ifdef MOTOR_TEMP_FILTER_ADC
+	const bool temp_from_adc = conf->m_motor_temp_sens_type != TEMP_SENSOR_DISABLED;
+
+	if (temp_from_adc) {
+		// Filter in raw ADC counts and convert afterwards. Filtering the converted temperature
+		// would bias it, as the sensor curve is nonlinear.
+		float adc = motor->m_temp_motor_adc_block;
+		if (adc <= 0.0) {
+			// No full block averaged yet
+			adc = ADC_Value[is_motor_1 ? ADC_IND_TEMP_MOTOR : ADC_IND_TEMP_MOTOR_2];
+		}
+
+		if (motor->m_temp_motor_adc_filtered <= 0.0) {
+			motor->m_temp_motor_adc_filtered = adc;
+		}
+
+		UTILS_LP_FAST(motor->m_temp_motor_adc_filtered, adc, MOTOR_TEMP_LPF);
+		temp_motor = motor_temp_from_adc(motor->m_temp_motor_adc_filtered, conf);
+	} else {
+		temp_motor = motor->m_temp_override;
+	}
+#else
 	switch(conf->m_motor_temp_sens_type) {
 	case TEMP_SENSOR_NTC_10K_25C:
 		temp_motor = is_motor_1 ? NTC_TEMP_MOTOR(conf->m_ntc_motor_beta) : NTC_TEMP_MOTOR_2(conf->m_ntc_motor_beta);
@@ -2317,6 +2411,7 @@ static void update_override_limits(volatile motor_if_state_t *motor, volatile mc
 		temp_motor = motor->m_temp_override;
 		break;
 	}
+#endif
 
 	// If the reading is messed up (by e.g. reading 0 on the ADC and dividing by 0) we avoid putting an
 	// invalid value in the filter, as it will never recover. It is probably safest to keep running the
@@ -2326,7 +2421,16 @@ static void update_override_limits(volatile motor_if_state_t *motor, volatile mc
 		temp_motor = -100.0;
 	}
 
+#ifdef MOTOR_TEMP_FILTER_ADC
+	if (temp_from_adc) {
+		// Already filtered in the ADC domain
+		motor->m_temp_motor = temp_motor;
+	} else {
+		UTILS_LP_FAST(motor->m_temp_motor, temp_motor, MOTOR_TEMP_LPF);
+	}
+#else
 	UTILS_LP_FAST(motor->m_temp_motor, temp_motor, MOTOR_TEMP_LPF);
+#endif
 
 #ifdef HW_HAS_GATE_DRIVER_SUPPLY_MONITOR
 	UTILS_LP_FAST(motor->m_gate_driver_voltage, GET_GATE_DRIVER_SUPPLY_VOLTAGE(), 0.01);
